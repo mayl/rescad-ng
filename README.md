@@ -11,15 +11,15 @@ browser, compiled to WebAssembly: **[try it online](https://mayl.github.io/resca
 
 | Tab | Finds |
 |---|---|
-| **Nearest** | The preferred value closest to what you typed, plus the next one either side |
-| **Series** | Pairs where R1 + R2 ≈ the desired value |
-| **Parallel** | Pairs where R1 ‖ R2 ≈ the desired value |
+| **Nearest** | **Single:** the preferred value closest to what you typed, plus the next one either side. **Series** / **Parallel:** pairs where R1 + R2 or R1 ‖ R2 ≈ the desired value. **Any:** single values and both kinds of pair together, best first |
+| **Series** | Tunes a resistor you already have (any value, e.g. one already on the board) **up** to the desired value: the preferred R2 to add in series |
+| **Parallel** | Tunes a resistor you already have **down** to the desired value: the preferred R2 to add in parallel |
 | **Network** | Three-resistor networks R1 + (R2 ‖ R3) and R1 ‖ (R2 + R3), which get far closer than any pair |
 | **Divider** | Voltage dividers where R2/(R1+R2) ≈ a ratio, with the output resistance R1 ‖ R2 kept between a min and max. **3 resistors** mode makes one leg a series or parallel pair (R1+R2 / R3, R1‖R2 / R3, R1 / R2+R3, R1 / R2‖R3) for ratios no pair can hit |
 | **Trim** | Adjustable circuits built around a trimmer: a **divider** (R1, trimmer, R2, output on the wiper), or a **resistor** (Rs + P, Rs + (P ‖ Rp) or (Rs + P) ‖ Rp) |
 
-The Nearest, Series, Parallel and Divider searches, default error limits and value notation were
-recovered from the original program, so results line up with ResCad's.
+The Nearest (single, series and parallel) and Divider searches, default error limits and value
+notation were recovered from the original program, so results line up with ResCad's.
 
 ### Trimmer circuits
 
@@ -41,6 +41,7 @@ trimmer's travel. Trimmers come from the usual 1-2-5 values (10R to 2M).
 
 - Linux, Windows and macOS, as a single file with nothing to install
 - Results update live as you type. Pressing Enter isn't needed any more.
+- Tuning an existing resistor up or down with a second one in series or parallel
 - Three-resistor networks and dividers, and trimmable dividers and resistors
 - E48 added to the E6, E12, E24, E96 and E192 series. Series can be combined, e.g. E12 + E96.
 - Results are sorted by actual error and colour-coded green, amber or red
@@ -131,7 +132,7 @@ Without Nix, a stable Rust toolchain is enough for a native build: `cargo build 
 | File | Contents |
 |---|---|
 | `core/src/eseries.rs` | E-series tables (IEC 60063) and the nearest-value lookup |
-| `core/src/calc.rs` | The Nearest, Series, Parallel, Network, Divider (2 and 3 resistors) and Trim searches |
+| `core/src/calc.rs` | The Nearest (single, pairs, any), Series and Parallel tuning, Network, Divider (2 and 3 resistors) and Trim searches |
 | `core/src/units.rs` | Parsing and formatting of RKM-notation values |
 | `core/src/colour_code.rs` | The colour-band code (IEC 60062) |
 | `core/src/sketch.rs` | Layout of the little circuit schematics, drawn by both front ends |

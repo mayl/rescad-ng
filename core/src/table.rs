@@ -1,16 +1,25 @@
 //! What both front ends show: the calculator modes, turning the typed inputs
 //! into results, and formatting result rows as table cells.
 
-use crate::calc::{self, DividerError, Kind, Row};
+use crate::calc::{self, DividerError, Kind, Row, TuneError};
 use crate::eseries::SeriesMask;
 use crate::units;
 
 /// A calculator.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Mode {
+    /// The nearest single values.
     Nearest,
+    /// Pairs R1 + R2.
     Series,
+    /// Pairs R1 ∥ R2.
     Parallel,
+    /// Single values and both kinds of pair together.
+    NearestAny,
+    /// An existing resistor tuned up with a second one in series.
+    AddSeries,
+    /// An existing resistor tuned down with a second one in parallel.
+    AddParallel,
     Network,
     Divider,
     /// Divider with one leg made of two resistors.
@@ -36,6 +45,9 @@ impl Mode {
             Mode::Nearest => "Closest preferred values",
             Mode::Series => "R1 + R2 in series",
             Mode::Parallel => "R1 || R2 in parallel",
+            Mode::NearestAny => "R,  R1 + R2  or  R1 || R2",
+            Mode::AddSeries => "Raise R1 with R2 in series: R1 + R2",
+            Mode::AddParallel => "Lower R1 with R2 in parallel: R1 || R2",
             Mode::Network => "R1 + (R2 || R3)  or  R1 || (R2 + R3)",
             Mode::Divider => "ratio = R2 / (R1+R2)    RO = R1 || R2",
             Mode::Divider3 => "R1+R2 / R3,  R1||R2 / R3,  R1 / R2+R3  or  R1 / R2||R3",
@@ -49,6 +61,9 @@ impl Mode {
             Mode::Nearest => &["% err", "R"],
             Mode::Series => &["% err", "R1", "R2", "R1+R2"],
             Mode::Parallel => &["% err", "R1", "R2", "R1||R2"],
+            Mode::NearestAny => &["% err", "R1", "R2", "Total", "Circuit"],
+            Mode::AddSeries => &["% err", "R2", "R1+R2"],
+            Mode::AddParallel => &["% err", "R2", "R1||R2"],
             Mode::Network => &["% err", "R1", "R2", "R3", "Total", "Circuit"],
             Mode::Divider => &["% err", "R1", "R2", "Ratio", "RO"],
             Mode::Divider3 => &["% err", "R1", "R2", "R3", "Ratio", "RO", "Circuit"],
@@ -72,6 +87,8 @@ impl Mode {
 pub struct Params {
     pub mode: Mode,
     pub value: String,
+    /// The resistor already fitted, for the tuning modes.
+    pub existing: String,
     pub ratio_num: String,
     pub ratio_den: String,
     pub ro_max: String,
@@ -88,6 +105,7 @@ impl Default for Params {
         Self {
             mode: Mode::Nearest,
             value: "1k23".into(),
+            existing: "1k".into(),
             ratio_num: "0.5".into(),
             ratio_den: "1".into(),
             ro_max: "10k".into(),
@@ -159,6 +177,31 @@ pub fn compute(p: &Params) -> Result<Vec<Row>, String> {
         Mode::Nearest => Ok(calc::nearest(p.mask, need(&p.value, "value")?)),
         Mode::Series => Ok(calc::series(p.mask, need(&p.value, "value")?, p.max_err)),
         Mode::Parallel => Ok(calc::parallel(p.mask, need(&p.value, "value")?, p.max_err)),
+        Mode::NearestAny => Ok(calc::nearest_any(
+            p.mask,
+            need(&p.value, "value")?,
+            p.max_err,
+        )),
+        Mode::AddSeries | Mode::AddParallel => {
+            let existing = need(&p.existing, "existing resistor")?;
+            let target = need(&p.value, "value")?;
+            let rows = if p.mode == Mode::AddSeries {
+                calc::add_series(p.mask, existing, target)
+            } else {
+                calc::add_parallel(p.mask, existing, target)
+            };
+            rows.map_err(|e| {
+                match e {
+                    TuneError::TooLow => {
+                        "A series resistor can only raise R1: the desired value must be above it"
+                    }
+                    TuneError::TooHigh => {
+                        "A parallel resistor can only lower R1: the desired value must be below it"
+                    }
+                }
+                .to_string()
+            })
+        }
         Mode::Network => Ok(calc::network(p.mask, need(&p.value, "value")?, p.max_err)),
         Mode::Divider => {
             let (ratio, ro_min, ro_max) = divider_inputs()?;
@@ -194,8 +237,34 @@ pub fn cells(p: &Params, row: &Row) -> Vec<String> {
         return out;
     }
     let mut out = vec![units::format_error(row.error_pct)];
+    match (p.mode, &r[..]) {
+        (Mode::AddSeries, &[a, b]) => {
+            out.push(ohms(b));
+            out.push(units::format_digits(a + b, 5));
+            return out;
+        }
+        (Mode::AddParallel, &[a, b]) => {
+            out.push(ohms(b));
+            out.push(units::format_digits(a * b / (a + b), 5));
+            return out;
+        }
+        (Mode::NearestAny, &[a]) => {
+            out.extend([ohms(a), "–".into(), ohms(a), "single".into()]);
+            return out;
+        }
+        _ => {}
+    }
     out.extend(r.iter().map(|&v| ohms(v)));
     match (p.mode, &r[..]) {
+        (Mode::NearestAny, &[a, b]) => {
+            let total = if row.kind == Kind::Series {
+                a + b
+            } else {
+                a * b / (a + b)
+            };
+            out.push(units::format_digits(total, 5));
+            out.push(row.kind.circuit().into());
+        }
         (Mode::Network, &[a, b, c]) => {
             let total = if row.kind == Kind::SeriesParallel {
                 a + b * c / (b + c)
@@ -265,6 +334,9 @@ mod tests {
             Mode::Nearest,
             Mode::Series,
             Mode::Parallel,
+            Mode::NearestAny,
+            Mode::AddSeries,
+            Mode::AddParallel,
             Mode::Network,
             Mode::Divider,
             Mode::Divider3,
@@ -273,6 +345,13 @@ mod tests {
         ] {
             let p = Params {
                 mode,
+                // Parallel can only tune downwards.
+                existing: if mode == Mode::AddParallel {
+                    "1k5"
+                } else {
+                    "1k"
+                }
+                .into(),
                 ..Params::default()
             };
             let rows = compute(&p).unwrap();
@@ -290,5 +369,10 @@ mod tests {
             ..Params::default()
         };
         assert_eq!(compute(&p), Err("Enter a valid value".into()));
+        let p = Params {
+            mode: Mode::AddParallel,
+            ..Params::default()
+        };
+        assert!(compute(&p).unwrap_err().contains("below"));
     }
 }

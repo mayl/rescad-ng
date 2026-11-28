@@ -39,6 +39,34 @@ const TABS: [(Tab, &str, &str); 7] = [
     (Tab::About, "About", "KeyA"),
 ];
 
+/// What the Nearest tab searches.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NearestMode {
+    Single,
+    Series,
+    Parallel,
+    Any,
+}
+
+const NEAREST_MODES: [(NearestMode, &str, &str); 4] = [
+    (
+        NearestMode::Single,
+        "Single",
+        "The closest preferred values",
+    ),
+    (NearestMode::Series, "Series", "Pairs R1 + R2 in series"),
+    (
+        NearestMode::Parallel,
+        "Parallel",
+        "Pairs R1 || R2 in parallel",
+    ),
+    (
+        NearestMode::Any,
+        "Any",
+        "Single values and series and parallel pairs together",
+    ),
+];
+
 /// Alt+digit shortcuts for the series buttons, as on the desktop.
 const SERIES_KEYS: [(SeriesMask, &str); 6] = [
     (SeriesMask::E6, "Digit6"),
@@ -58,10 +86,13 @@ fn main() {
 #[derive(Clone, Copy)]
 struct State {
     tab: RwSignal<Tab>,
+    nearest_mode: RwSignal<NearestMode>,
     trim_divider: RwSignal<bool>,
     /// The Divider tab searches three-resistor dividers.
     divider3: RwSignal<bool>,
     value: RwSignal<String>,
+    /// The resistor the Series and Parallel tabs tune.
+    existing: RwSignal<String>,
     ratio_num: RwSignal<String>,
     ratio_den: RwSignal<String>,
     ro_max: RwSignal<String>,
@@ -82,9 +113,11 @@ impl State {
     fn new() -> Self {
         let defaults = Params::default();
         let tab = RwSignal::new(Tab::Nearest);
+        let nearest_mode = RwSignal::new(NearestMode::Single);
         let trim_divider = RwSignal::new(true);
         let divider3 = RwSignal::new(false);
         let value = RwSignal::new(defaults.value.clone());
+        let existing = RwSignal::new(defaults.existing.clone());
         let ratio_num = RwSignal::new(defaults.ratio_num.clone());
         let ratio_den = RwSignal::new(defaults.ratio_den.clone());
         let ro_max = RwSignal::new(defaults.ro_max.clone());
@@ -98,17 +131,23 @@ impl State {
         let params = Memo::new(move |_| {
             let mode = match (tab.get(), trim_divider.get()) {
                 (Tab::Divider, _) if divider3.get() => Mode::Divider3,
-                (Tab::Series, _) => Mode::Series,
-                (Tab::Parallel, _) => Mode::Parallel,
+                (Tab::Series, _) => Mode::AddSeries,
+                (Tab::Parallel, _) => Mode::AddParallel,
                 (Tab::Network, _) => Mode::Network,
                 (Tab::Divider, _) => Mode::Divider,
                 (Tab::Trim, true) => Mode::TrimDivider,
                 (Tab::Trim, false) => Mode::TrimResistor,
-                (Tab::Nearest | Tab::About, _) => Mode::Nearest,
+                (Tab::Nearest | Tab::About, _) => match nearest_mode.get() {
+                    NearestMode::Single => Mode::Nearest,
+                    NearestMode::Series => Mode::Series,
+                    NearestMode::Parallel => Mode::Parallel,
+                    NearestMode::Any => Mode::NearestAny,
+                },
             };
             let mut p = Params {
                 mode,
                 value: value.get(),
+                existing: existing.get(),
                 ratio_num: ratio_num.get(),
                 ratio_den: ratio_den.get(),
                 ro_max: ro_max.get(),
@@ -129,9 +168,11 @@ impl State {
 
         let state = Self {
             tab,
+            nearest_mode,
             trim_divider,
             divider3,
             value,
+            existing,
             ratio_num,
             ratio_den,
             ro_max,
@@ -309,6 +350,7 @@ fn App() -> impl IntoView {
     on_cleanup(move || handle.remove());
     Effect::new(move |_| {
         state.tab.track();
+        state.nearest_mode.track();
         state.trim_divider.track();
         state.divider3.track();
         focus_first_input();
@@ -437,27 +479,41 @@ fn Inputs(state: State) -> impl IntoView {
         Some(sketch_svg(&sk, (260.0 / sk.width).min(4.5), true))
     };
 
-    // A pair of chips choosing between two variants of a tab.
-    let mode_button =
-        move |sig: RwSignal<bool>, on: bool, name: &'static str, tip: &'static str| {
-            view! {
-                <button
-                    class="chip"
-                    class:on=move || sig.get() == on
-                    title=tip
-                    on:click=move |_| {
-                        if sig.get_untracked() != on {
-                            sig.set(on);
-                            state.selected.set(Some(0));
-                        }
-                    }
-                >
-                    {name}
-                </button>
-            }
-        };
+    let mode_button = move |sig: RwSignal<bool>, on: bool, name, tip| {
+        mode_chip(sig, state.selected, on, name, tip)
+    };
+    let tune_fields = move || {
+        view! {
+            <div class="grid">
+                <label>"Existing R1"</label>
+                {field(state.existing, true, false)}
+                <label>"Desired value"</label>
+                {field(state.value, false, false)}
+            </div>
+        }
+    };
 
     move || match state.tab.get() {
+        Tab::Nearest => view! {
+            <div class="modes">
+                {NEAREST_MODES
+                    .iter()
+                    .map(|&(mode, name, tip)| {
+                        mode_chip(state.nearest_mode, state.selected, mode, name, tip)
+                    })
+                    .collect_view()}
+            </div>
+            {value_field()}
+            <p class="hint">{hint}</p>
+            {selected_sketch}
+        }
+        .into_any(),
+        Tab::Series | Tab::Parallel => view! {
+            {tune_fields()}
+            <p class="hint">{hint}</p>
+            {selected_sketch}
+        }
+        .into_any(),
         Tab::Divider => view! {
             <div class="modes">
                 {mode_button(state.divider3, false, "2 resistors", "R1 on top, R2 at the bottom")}
@@ -512,6 +568,32 @@ fn Inputs(state: State) -> impl IntoView {
             {selected_sketch}
         }
         .into_any(),
+    }
+}
+
+/// One of a row of chips choosing between variants of a tab; choosing one
+/// moves the selection back to the first result.
+fn mode_chip<T: Copy + PartialEq + Send + Sync + 'static>(
+    sig: RwSignal<T>,
+    selected: RwSignal<Option<usize>>,
+    on: T,
+    name: &'static str,
+    tip: &'static str,
+) -> impl IntoView {
+    view! {
+        <button
+            class="chip"
+            class:on=move || sig.get() == on
+            title=tip
+            on:click=move |_| {
+                if sig.get_untracked() != on {
+                    sig.set(on);
+                    selected.set(Some(0));
+                }
+            }
+        >
+            {name}
+        </button>
     }
 }
 
@@ -965,7 +1047,7 @@ fn About() -> impl IntoView {
             <h1>"ResCAD NG"</h1>
             <p>{format!("version {}", env!("CARGO_PKG_VERSION"))}</p>
             <p>
-                "Standard-value resistor calculator: nearest value, pairs, three-resistor networks, dividers and trimmer circuits."
+                "Standard-value resistor calculator: nearest value and pairs, tuning a resistor with a second one, three-resistor networks, dividers and trimmer circuits."
             </p>
             <p class="weak">
                 "A tribute to Resistor CAD 2.0 © 1996–2006 Terry Harris, Vader Systems"

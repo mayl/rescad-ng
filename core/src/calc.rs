@@ -1,6 +1,8 @@
 //! The ResCad calculators: nearest value, series pair, parallel pair and
 //! voltage divider, whose search strategies follow the original program, plus
-//! the trimmable divider.  Results are returned sorted best first.
+//! three-resistor networks and dividers, tuning an existing resistor with a
+//! second one, and the trimmer circuits.  Results are returned sorted best
+//! first.
 
 use crate::eseries::{SeriesMask, neighbours};
 
@@ -13,8 +15,12 @@ const MAX_ROWS: usize = 2000;
 /// The circuit a result row describes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// One resistor, a series or parallel pair, or a divider R1 / R2.
+    /// One resistor, or a divider R1 / R2.
     Plain,
+    /// R1 + R2.
+    Series,
+    /// R1 ∥ R2.
+    Parallel,
     /// R1 + (R2 ∥ R3).
     SeriesParallel,
     /// R1 ∥ (R2 + R3).
@@ -42,6 +48,8 @@ impl Kind {
     pub fn circuit(self) -> &'static str {
         match self {
             Kind::Plain => "",
+            Kind::Series => "R1 + R2",
+            Kind::Parallel => "R1 || R2",
             Kind::SeriesParallel => "R1 + R2||R3",
             Kind::ParallelSeries => "R1 || (R2+R3)",
             Kind::PotDivider => "R1 – P – R2",
@@ -59,7 +67,7 @@ impl Kind {
     pub fn labels(self, parts: usize) -> &'static [&'static str] {
         match self {
             Kind::Plain if parts == 1 => &["R"],
-            Kind::Plain => &["R1", "R2"],
+            Kind::Plain | Kind::Series | Kind::Parallel => &["R1", "R2"],
             Kind::SeriesParallel
             | Kind::ParallelSeries
             | Kind::DividerTopSeries
@@ -166,7 +174,7 @@ pub fn series(mask: SeriesMask, target: f64, max_err: f64) -> Vec<Row> {
                 rows.push(Row {
                     error_pct: err,
                     resistors: vec![r1.max(r2), r1.min(r2)],
-                    kind: Kind::Plain,
+                    kind: Kind::Series,
                 });
             }
         }
@@ -198,7 +206,7 @@ pub fn parallel(mask: SeriesMask, target: f64, max_err: f64) -> Vec<Row> {
                 rows.push(Row {
                     error_pct: err,
                     resistors: vec![r1.min(r2), r1.max(r2)],
-                    kind: Kind::Plain,
+                    kind: Kind::Parallel,
                 });
             }
         }
@@ -206,6 +214,103 @@ pub fn parallel(mask: SeriesMask, target: f64, max_err: f64) -> Vec<Row> {
     }
     sort(&mut rows);
     rows
+}
+
+/// The best single values, series pairs and parallel pairs for `target`
+/// together, best first.  Single values are kept within `max_err`, like the
+/// pairs.
+pub fn nearest_any(mask: SeriesMask, target: f64, max_err: f64) -> Vec<Row> {
+    let mut rows: Vec<Row> = nearest(mask, target)
+        .into_iter()
+        .filter(|r| r.error_pct.abs() < max_err)
+        .collect();
+    rows.extend(series(mask, target, max_err));
+    rows.extend(parallel(mask, target, max_err));
+    // On equal error, one part beats two.
+    rows.sort_by(|a, b| {
+        a.error_pct
+            .abs()
+            .total_cmp(&b.error_pct.abs())
+            .then_with(|| a.resistors.len().cmp(&b.resistors.len()))
+            .then_with(|| a.resistors[0].total_cmp(&b.resistors[0]))
+    });
+    rows.truncate(MAX_ROWS);
+    rows
+}
+
+/// Why an existing resistor can't be tuned to the target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TuneError {
+    /// A series resistor can only raise the value.
+    TooLow,
+    /// A parallel resistor can only lower the value.
+    TooHigh,
+}
+
+/// The preferred value nearest `ideal` and its neighbours either side, each
+/// rated by the total `combine` gives with it against `target`.
+fn tune(
+    mask: SeriesMask,
+    existing: f64,
+    target: f64,
+    ideal: f64,
+    kind: Kind,
+    combine: fn(f64, f64) -> f64,
+) -> Vec<Row> {
+    if mask.is_empty() || !usable(ideal) {
+        return Vec::new();
+    }
+    let best = neighbours(mask, ideal).nearest;
+    let around = neighbours(mask, best);
+    let mut rows: Vec<Row> = [best, around.below, around.above]
+        .into_iter()
+        .map(|r2| Row {
+            error_pct: pct(combine(existing, r2), target),
+            resistors: vec![existing, r2],
+            kind,
+        })
+        .collect();
+    sort(&mut rows);
+    rows.dedup();
+    rows
+}
+
+/// Tunes an existing resistor `existing` (any value) up to `target` with a
+/// preferred value R2 in series: the best R2 and its neighbours.
+pub fn add_series(mask: SeriesMask, existing: f64, target: f64) -> Result<Vec<Row>, TuneError> {
+    if !usable(existing) || !usable(target) {
+        return Ok(Vec::new());
+    }
+    if target <= existing {
+        return Err(TuneError::TooLow);
+    }
+    Ok(tune(
+        mask,
+        existing,
+        target,
+        target - existing,
+        Kind::Series,
+        |a, b| a + b,
+    ))
+}
+
+/// Tunes an existing resistor `existing` (any value) down to `target` with a
+/// preferred value R2 in parallel: the best R2 and its neighbours.
+pub fn add_parallel(mask: SeriesMask, existing: f64, target: f64) -> Result<Vec<Row>, TuneError> {
+    if !usable(existing) || !usable(target) {
+        return Ok(Vec::new());
+    }
+    if target >= existing {
+        return Err(TuneError::TooHigh);
+    }
+    Ok(tune(
+        mask,
+        existing,
+        target,
+        target * existing / (existing - target),
+        Kind::Parallel,
+        par,
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -721,6 +826,50 @@ mod tests {
     }
 
     #[test]
+    fn nearest_any_mixes_singles_and_pairs() {
+        // 1k23 from E12: no single value within 2 %, but pairs are.
+        let rows = nearest_any(E12, 1230.0, 2.0);
+        assert!(rows.iter().all(|r| r.error_pct.abs() < 2.0));
+        assert!(rows.iter().any(|r| r.kind == Kind::Series));
+        assert!(rows.iter().any(|r| r.kind == Kind::Parallel));
+        assert!(rows.iter().all(|r| r.resistors.len() == 2));
+        // 1k2 is itself in E12, so the single value comes first, even ahead
+        // of exact E24 pairs such as 1k + 200R.
+        let rows = nearest_any(E12, 1200.0, 2.0);
+        assert_eq!(rows[0].resistors, vec![1200.0]);
+        let rows = nearest_any(E24, 1200.0, 2.0);
+        assert_eq!(rows[0].resistors, vec![1200.0]);
+        assert_eq!(rows[1].error_pct, 0.0);
+        assert!(
+            rows.windows(2)
+                .all(|w| w[0].error_pct.abs() <= w[1].error_pct.abs())
+        );
+    }
+
+    #[test]
+    fn tuning_adds_one_resistor() {
+        // A measured 1k03 up to 1k1: 68R in series is closest (1k098).
+        let rows = add_series(E12, 1030.0, 1100.0).unwrap();
+        assert_eq!(rows[0].resistors, vec![1030.0, 68.0]);
+        assert_eq!(rows.len(), 3);
+        for r in &rows {
+            let sum = r.resistors[0] + r.resistors[1];
+            assert!((pct(sum, 1100.0) - r.error_pct).abs() < 1e-9);
+        }
+        // 1k down to 500R: 1k in parallel is exact.
+        let rows = add_parallel(SeriesMask::E6, 1000.0, 500.0).unwrap();
+        assert_eq!(rows[0].resistors, vec![1000.0, 1000.0]);
+        assert_eq!(rows[0].error_pct, 0.0);
+        assert!(
+            rows.windows(2)
+                .all(|w| w[0].error_pct.abs() <= w[1].error_pct.abs())
+        );
+        // Series can only go up, parallel only down.
+        assert_eq!(add_series(E12, 1000.0, 1000.0), Err(TuneError::TooLow));
+        assert_eq!(add_parallel(E12, 1000.0, 1200.0), Err(TuneError::TooHigh));
+    }
+
+    #[test]
     fn divider_half() {
         let rows = divider(E12, 0.5, 1000.0, 10000.0, 9.99).unwrap();
         assert!(!rows.is_empty());
@@ -756,6 +905,9 @@ mod tests {
         assert!(nearest(none, 1000.0).is_empty());
         assert!(series(none, 1000.0, 5.0).is_empty());
         assert!(parallel(none, 1000.0, 5.0).is_empty());
+        assert!(nearest_any(none, 1000.0, 5.0).is_empty());
+        assert!(add_series(none, 1000.0, 1100.0).unwrap().is_empty());
+        assert!(add_parallel(none, 1000.0, 900.0).unwrap().is_empty());
         assert!(divider(none, 0.5, 1e3, 1e4, 5.0).unwrap().is_empty());
         assert!(divider3(none, 0.5, 1e3, 1e4, 5.0).unwrap().is_empty());
         assert!(network(none, 1000.0, 5.0).is_empty());
@@ -768,6 +920,10 @@ mod tests {
         let all = SeriesMask(0x3f);
         let _ = series(all, 1e15, 2.0);
         let _ = parallel(all, 1e-15, 2.0);
+        let _ = nearest_any(all, 1e15, 2.0);
+        let _ = add_series(all, 1.0, 1e15).unwrap();
+        let _ = add_parallel(all, 1e15, 1e-15).unwrap();
+        let _ = add_parallel(all, 1000.0, 999.999_999).unwrap();
         let _ = divider(all, 0.0001, 1e-3, 1e12, 2.0).unwrap();
         let _ = divider3(all, 0.0001, 1e-3, 1e12, 2.0).unwrap();
         let _ = divider3(all, 0.9999, 1e-3, 1e12, 2.0).unwrap();

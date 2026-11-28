@@ -35,6 +35,36 @@ impl Tab {
     ];
 }
 
+/// What the Nearest tab searches.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NearestMode {
+    Single,
+    Series,
+    Parallel,
+    Any,
+}
+
+impl NearestMode {
+    const ALL: [(NearestMode, &'static str, &'static str); 4] = [
+        (
+            NearestMode::Single,
+            "Single",
+            "The closest preferred values",
+        ),
+        (NearestMode::Series, "Series", "Pairs R1 + R2 in series"),
+        (
+            NearestMode::Parallel,
+            "Parallel",
+            "Pairs R1 || R2 in parallel",
+        ),
+        (
+            NearestMode::Any,
+            "Any",
+            "Single values and series and parallel pairs together",
+        ),
+    ];
+}
+
 /// What the Trim tab designs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TrimMode {
@@ -58,8 +88,11 @@ type Outcome = Result<Vec<Row>, String>;
 
 pub struct ResCadApp {
     tab: Tab,
-    /// Shared by the Nearest, Series and Parallel tabs, as in the original.
+    /// Shared by the value tabs, as in the original.
     value: String,
+    /// The resistor the Series and Parallel tabs tune.
+    existing: String,
+    nearest_mode: NearestMode,
     ratio_num: String,
     ratio_den: String,
     ro_max: String,
@@ -87,6 +120,8 @@ impl Default for ResCadApp {
         Self {
             tab: Tab::Nearest,
             value: "1k23".into(),
+            existing: "1k".into(),
+            nearest_mode: NearestMode::Single,
             ratio_num: "0.5".into(),
             ratio_den: "1".into(),
             ro_max: "10k".into(),
@@ -109,14 +144,19 @@ impl Default for ResCadApp {
 impl ResCadApp {
     fn mode(&self) -> Mode {
         match (self.tab, self.trim_mode) {
-            (Tab::Series, _) => Mode::Series,
-            (Tab::Parallel, _) => Mode::Parallel,
+            (Tab::Series, _) => Mode::AddSeries,
+            (Tab::Parallel, _) => Mode::AddParallel,
             (Tab::Network, _) => Mode::Network,
             (Tab::Divider, _) if self.divider3 => Mode::Divider3,
             (Tab::Divider, _) => Mode::Divider,
             (Tab::Trim, TrimMode::Divider) => Mode::TrimDivider,
             (Tab::Trim, TrimMode::Resistor) => Mode::TrimResistor,
-            (Tab::Nearest | Tab::About, _) => Mode::Nearest,
+            (Tab::Nearest | Tab::About, _) => match self.nearest_mode {
+                NearestMode::Single => Mode::Nearest,
+                NearestMode::Series => Mode::Series,
+                NearestMode::Parallel => Mode::Parallel,
+                NearestMode::Any => Mode::NearestAny,
+            },
         }
     }
 
@@ -124,6 +164,7 @@ impl ResCadApp {
         Params {
             mode: self.mode(),
             value: self.value.clone(),
+            existing: self.existing.clone(),
             ratio_num: self.ratio_num.clone(),
             ratio_den: self.ratio_den.clone(),
             ro_max: self.ro_max.clone(),
@@ -303,17 +344,48 @@ impl ResCadApp {
 
         let first_id;
         match self.tab {
-            Tab::Nearest | Tab::Series | Tab::Parallel | Tab::Network => {
+            Tab::Nearest | Tab::Network => {
+                if self.tab == Tab::Nearest {
+                    ui.horizontal(|ui| {
+                        for (mode, name, tip) in NearestMode::ALL {
+                            let on = self.nearest_mode == mode;
+                            if ui
+                                .add(egui::Button::selectable(on, name))
+                                .on_hover_text(tip)
+                                .clicked()
+                                && !on
+                            {
+                                self.nearest_mode = mode;
+                                self.selected = Some(0);
+                                self.focus_input = true;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
                 first_id = "value";
                 self.value_field(ui);
-                let hint = match self.tab {
-                    Tab::Nearest => "Closest preferred values",
-                    Tab::Series => "R1 + R2 in series",
-                    Tab::Parallel => "R1 || R2 in parallel",
-                    _ => "R1 + (R2 || R3)  or  R1 || (R2 + R3)",
-                };
                 ui.add_space(4.0);
-                ui.label(RichText::new(hint).weak());
+                ui.label(RichText::new(self.mode().hint()).weak());
+                self.selected_sketch(ui);
+            }
+            Tab::Series | Tab::Parallel => {
+                first_id = "existing";
+                egui::Grid::new("inputs")
+                    .num_columns(2)
+                    .spacing([10.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Existing R1");
+                        let r = ui.add(field(&mut self.existing, "existing"));
+                        mark_invalid(ui, &r, units::parse(&self.existing).is_none());
+                        ui.end_row();
+                        ui.label("Desired value");
+                        let r = ui.add(field(&mut self.value, "value"));
+                        mark_invalid(ui, &r, units::parse(&self.value).is_none());
+                        ui.end_row();
+                    });
+                ui.add_space(4.0);
+                ui.label(RichText::new(self.mode().hint()).weak());
                 self.selected_sketch(ui);
             }
             Tab::Divider => {
@@ -398,6 +470,7 @@ impl ResCadApp {
             if let Some(mut state) = TextEdit::load_state(ui.ctx(), id) {
                 let len = match first_id {
                     "value" => self.value.chars().count(),
+                    "existing" => self.existing.chars().count(),
                     _ => self.ratio_num.chars().count(),
                 };
                 state
@@ -732,7 +805,7 @@ impl ResCadApp {
             ui.heading(RichText::new("ResCAD NG").size(26.0).strong());
             ui.label(format!("version {}", env!("CARGO_PKG_VERSION")));
             ui.add_space(6.0);
-            ui.label("Standard-value resistor calculator: nearest value, pairs, three-resistor networks, dividers and trimmer circuits.");
+            ui.label("Standard-value resistor calculator: nearest value and pairs, tuning a resistor with a second one, three-resistor networks, dividers and trimmer circuits.");
             ui.add_space(6.0);
             ui.label(
                 RichText::new("A tribute to Resistor CAD 2.0 © 1996–2006 Terry Harris, Vader Systems").weak(),

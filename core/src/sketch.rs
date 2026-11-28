@@ -194,6 +194,8 @@ fn divider(top: Part, bottom: Part) -> Sketch {
 pub fn sketch(kind: Kind) -> Option<Sketch> {
     Some(match kind {
         Kind::Plain | Kind::PotDivider => return None,
+        Kind::Series => two_terminal(Series(vec![R("R1"), R("R2")])),
+        Kind::Parallel => two_terminal(Parallel(vec![R("R1"), R("R2")])),
         Kind::SeriesParallel => {
             two_terminal(Series(vec![R("R1"), Parallel(vec![R("R2"), R("R3")])]))
         }
@@ -219,6 +221,8 @@ mod tests {
     #[test]
     fn sketches_fit_their_box_and_name_every_part() {
         for kind in [
+            Kind::Series,
+            Kind::Parallel,
             Kind::SeriesParallel,
             Kind::ParallelSeries,
             Kind::PotSeries,
