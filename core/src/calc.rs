@@ -1,10 +1,11 @@
-//! The ResCad calculators: nearest value, series pair, parallel pair and
-//! voltage divider, whose search strategies follow the original program, plus
-//! three-resistor networks and dividers, tuning an existing resistor with a
+//! The ResCad calculators: nearest value and voltage divider, whose search
+//! strategies follow the original program, plus networks of up to four
+//! resistors, three-resistor dividers, tuning an existing resistor with a
 //! second one, and the trimmer circuits.  Results are returned sorted best
 //! first.
 
 use crate::eseries::{SeriesMask, neighbours};
+use crate::net;
 
 /// Upper bound on loop iterations, so absurd inputs can never hang the UI.
 const MAX_STEPS: usize = 100_000;
@@ -21,10 +22,8 @@ pub enum Kind {
     Series,
     /// R1 ∥ R2.
     Parallel,
-    /// R1 + (R2 ∥ R3).
-    SeriesParallel,
-    /// R1 ∥ (R2 + R3).
-    ParallelSeries,
+    /// A network of two to four resistors, shaped as [`net::NETS`]`[i]`.
+    Net(u8),
     /// R1, trimmer, R2 from Vin to ground, output on the wiper.
     PotDivider,
     /// Rs + P.
@@ -41,6 +40,9 @@ pub enum Kind {
     DividerBottomSeries,
     /// Divider with R1 on top, R2 ∥ R3 at the bottom.
     DividerBottomParallel,
+    /// A two-resistor divider R1 / R2 in the R1 / R2 ∥ R3 layout, with R3
+    /// not fitted.
+    DividerDnp,
 }
 
 impl Kind {
@@ -50,8 +52,7 @@ impl Kind {
             Kind::Plain => "",
             Kind::Series => "R1 + R2",
             Kind::Parallel => "R1 || R2",
-            Kind::SeriesParallel => "R1 + R2||R3",
-            Kind::ParallelSeries => "R1 || (R2+R3)",
+            Kind::Net(i) => net::circuit(i as usize),
             Kind::PotDivider => "R1 – P – R2",
             Kind::PotSeries => "Rs + P",
             Kind::PotSeriesShunt => "Rs + P||Rp",
@@ -60,6 +61,7 @@ impl Kind {
             Kind::DividerTopParallel => "R1||R2 / R3",
             Kind::DividerBottomSeries => "R1 / R2+R3",
             Kind::DividerBottomParallel => "R1 / R2||R3",
+            Kind::DividerDnp => "R1 / R2||R3, R3 DNP",
         }
     }
 
@@ -67,10 +69,9 @@ impl Kind {
     pub fn labels(self, parts: usize) -> &'static [&'static str] {
         match self {
             Kind::Plain if parts == 1 => &["R"],
-            Kind::Plain | Kind::Series | Kind::Parallel => &["R1", "R2"],
-            Kind::SeriesParallel
-            | Kind::ParallelSeries
-            | Kind::DividerTopSeries
+            Kind::Plain | Kind::Series | Kind::Parallel | Kind::DividerDnp => &["R1", "R2"],
+            Kind::Net(_) => &net::LABELS[..parts.min(4)],
+            Kind::DividerTopSeries
             | Kind::DividerTopParallel
             | Kind::DividerBottomSeries
             | Kind::DividerBottomParallel => &["R1", "R2", "R3"],
@@ -92,11 +93,22 @@ impl Kind {
     /// divider row, or `None` if the row is not a fixed divider.
     pub fn divider_legs(self, r: &[f64]) -> Option<(f64, f64)> {
         Some(match (self, r) {
-            (Kind::Plain, &[a, b]) => (a, b),
+            (Kind::Plain | Kind::DividerDnp, &[a, b]) => (a, b),
             (Kind::DividerTopSeries, &[a, b, c]) => (a + b, c),
             (Kind::DividerTopParallel, &[a, b, c]) => (par(a, b), c),
             (Kind::DividerBottomSeries, &[a, b, c]) => (a, b + c),
             (Kind::DividerBottomParallel, &[a, b, c]) => (a, par(b, c)),
+            _ => return None,
+        })
+    }
+
+    /// The resistance of a two-terminal row: a single resistor or a network.
+    pub fn total(self, r: &[f64]) -> Option<f64> {
+        Some(match (self, r) {
+            (Kind::Plain, &[a]) => a,
+            (Kind::Series, &[a, b]) => a + b,
+            (Kind::Parallel, &[a, b]) => par(a, b),
+            (Kind::Net(i), _) => net::NETS[i as usize].value(r),
             _ => return None,
         })
     }
@@ -130,6 +142,17 @@ fn sort(rows: &mut [Row]) {
     });
 }
 
+/// Like [`sort`], but on equal error fewer parts come first.
+fn sort_fewest_first(rows: &mut [Row]) {
+    rows.sort_by(|a, b| {
+        a.error_pct
+            .abs()
+            .total_cmp(&b.error_pct.abs())
+            .then_with(|| a.resistors.len().cmp(&b.resistors.len()))
+            .then_with(|| a.resistors[0].total_cmp(&b.resistors[0]))
+    });
+}
+
 fn usable(v: f64) -> bool {
     v.is_finite() && v > 0.0
 }
@@ -153,88 +176,36 @@ pub fn nearest(mask: SeriesMask, target: f64) -> Vec<Row> {
     rows
 }
 
-/// Pairs R1 + R2 ≈ `target`.  R1 walks down the series from the nearest value
-/// to just under half the target; R2 is the best match for the remainder.
-pub fn series(mask: SeriesMask, target: f64, max_err: f64) -> Vec<Row> {
-    let mut rows = Vec::new();
-    if mask.is_empty() || !usable(target) {
-        return rows;
-    }
-    let limit = target / 2.01;
-    let mut r1 = neighbours(mask, target).nearest;
-    for _ in 0..MAX_STEPS {
-        if r1 <= limit {
+/// Error (%) below which more parts are not worth searching for: it is far
+/// inside the tolerance of any resistor.
+const PRECISE_ENOUGH: f64 = 0.001;
+
+/// Results with up to `parts` resistors (1 to 4) near `target`.  One part
+/// gives [`nearest`], the closest preferred value and its neighbours.  Each
+/// further part only adds networks closer than everything with fewer parts
+/// and within `max_err`, so the simplest way to get that close always shows;
+/// once something is within [`PRECISE_ENOUGH`], no more parts are tried.
+pub fn nearest_upto(mask: SeriesMask, target: f64, max_err: f64, parts: u8) -> Vec<Row> {
+    let mut rows = nearest(mask, target);
+    let mut best = rows
+        .iter()
+        .map(|r| r.error_pct.abs())
+        .fold(f64::INFINITY, f64::min);
+    for n in 2..=parts.min(4) as usize {
+        if best < PRECISE_ENOUGH {
             break;
         }
-        if target > r1 {
-            let r2 = neighbours(mask, target - r1).nearest;
-            let err = pct(r1 + r2, target);
-            if err.abs() < max_err {
-                // Show the larger resistor first, as the original did.
-                rows.push(Row {
-                    error_pct: err,
-                    resistors: vec![r1.max(r2), r1.min(r2)],
-                    kind: Kind::Series,
-                });
-            }
+        let more = net::search(mask, target, max_err.min(best), n);
+        if let Some(first) = more.first() {
+            best = best.min(first.0.abs());
         }
-        r1 = neighbours(mask, r1).below;
+        rows.extend(more.into_iter().map(|(error_pct, resistors, kind)| Row {
+            error_pct,
+            resistors,
+            kind: Kind::Net(kind as u8),
+        }));
     }
-    sort(&mut rows);
-    rows
-}
-
-/// Pairs R1 ∥ R2 ≈ `target`.  R1 walks up the series from the nearest value
-/// to just over twice the target; R2 is the best match for the remainder.
-pub fn parallel(mask: SeriesMask, target: f64, max_err: f64) -> Vec<Row> {
-    let mut rows = Vec::new();
-    if mask.is_empty() || !usable(target) {
-        return rows;
-    }
-    let limit = target * 2.01;
-    let mut r1 = neighbours(mask, target).nearest;
-    for _ in 0..MAX_STEPS {
-        if r1 >= limit {
-            break;
-        }
-        if r1 > target {
-            let r2 = neighbours(mask, target * r1 / (r1 - target)).nearest;
-            let rp = r1 * r2 / (r1 + r2);
-            let err = pct(rp, target);
-            if err.abs() < max_err {
-                // Show the smaller resistor first, as the original did.
-                rows.push(Row {
-                    error_pct: err,
-                    resistors: vec![r1.min(r2), r1.max(r2)],
-                    kind: Kind::Parallel,
-                });
-            }
-        }
-        r1 = neighbours(mask, r1).above;
-    }
-    sort(&mut rows);
-    rows
-}
-
-/// The best single values, series pairs and parallel pairs for `target`
-/// together, best first.  Single values are kept within `max_err`, like the
-/// pairs.
-pub fn nearest_any(mask: SeriesMask, target: f64, max_err: f64) -> Vec<Row> {
-    let mut rows: Vec<Row> = nearest(mask, target)
-        .into_iter()
-        .filter(|r| r.error_pct.abs() < max_err)
-        .collect();
-    rows.extend(series(mask, target, max_err));
-    rows.extend(parallel(mask, target, max_err));
-    // On equal error, one part beats two.
-    rows.sort_by(|a, b| {
-        a.error_pct
-            .abs()
-            .total_cmp(&b.error_pct.abs())
-            .then_with(|| a.resistors.len().cmp(&b.resistors.len()))
-            .then_with(|| a.resistors[0].total_cmp(&b.resistors[0]))
-    });
-    rows.truncate(MAX_ROWS);
+    sort_fewest_first(&mut rows);
     rows
 }
 
@@ -419,7 +390,9 @@ fn pairs(mask: SeriesMask, x: f64, steps: &mut usize, mut f: impl FnMut(bool, f6
 /// enough: one leg is a single resistor and the other a series or parallel
 /// pair (R1+R2 / R3, R1∥R2 / R3, R1 / R2+R3, R1 / R2∥R3).  As in
 /// [`divider`], the single resistor sweeps the range the output resistance
-/// limits allow, and the pair makes up the other leg.
+/// limits allow, and the pair makes up the other leg.  Two-resistor dividers
+/// are listed too, as R1 / R2∥R3 with R3 not fitted, wherever they are at
+/// least as good as a three-resistor one; on equal error they come first.
 pub fn divider3(
     mask: SeriesMask,
     ratio: f64,
@@ -497,72 +470,21 @@ pub fn divider3(
     sort(&mut rows);
     rows.dedup();
     rows.truncate(MAX_ROWS);
+
+    // Pairs at least as good as one of those (fewer parts win a tie), with
+    // R3 left off the board.
+    let worst = rows.last().map_or(f64::INFINITY, |r| r.error_pct.abs());
+    rows.extend(
+        divider(mask, ratio, ro_min, ro_max, max_err)?
+            .into_iter()
+            .filter(|r| r.error_pct.abs() <= worst)
+            .map(|r| Row {
+                kind: Kind::DividerDnp,
+                ..r
+            }),
+    );
+    sort_fewest_first(&mut rows);
     Ok(rows)
-}
-
-/// Three-resistor networks ≈ `target`: R1 + (R2 ∥ R3), where R1 carries at
-/// least half the value and the parallel pair makes up the rest, and
-/// R1 ∥ (R2 + R3), where R1 is at most twice the value and the series pair
-/// shunts it down.  These get far closer than any pair from the same series.
-pub fn network(mask: SeriesMask, target: f64, max_err: f64) -> Vec<Row> {
-    let mut rows = Vec::new();
-    if mask.is_empty() || !usable(target) {
-        return rows;
-    }
-    let mut steps = 0;
-    let push = |rows: &mut Vec<Row>, total: f64, resistors: Vec<f64>, kind| {
-        let err = pct(total, target);
-        if err.abs() < max_err {
-            rows.push(Row {
-                error_pct: err,
-                resistors,
-                kind,
-            });
-        }
-    };
-
-    // R1 + (R2 ∥ R3): R2 walks up from the remainder to twice it, R3 completes the pair.
-    let mut r1 = neighbours(mask, target).below;
-    while r1 >= target / 2.0 && steps < MAX_STEPS {
-        let rest = target - r1;
-        let mut r2 = neighbours(mask, rest).above;
-        while r2 <= rest * 2.01 && steps < MAX_STEPS {
-            steps += 1;
-            let r3 = neighbours(mask, rest * r2 / (r2 - rest)).nearest;
-            push(
-                &mut rows,
-                r1 + par(r2, r3),
-                vec![r1, r2.min(r3), r2.max(r3)],
-                Kind::SeriesParallel,
-            );
-            r2 = neighbours(mask, r2).above;
-        }
-        r1 = neighbours(mask, r1).below;
-    }
-
-    // R1 ∥ (R2 + R3): R2 walks down from the needed branch value to half of it.
-    let mut r1 = neighbours(mask, target).above;
-    while r1 <= target * 2.01 && steps < MAX_STEPS {
-        let branch = target * r1 / (r1 - target);
-        let mut r2 = neighbours(mask, branch).below;
-        while r2 >= branch / 2.01 && steps < MAX_STEPS {
-            steps += 1;
-            let r3 = neighbours(mask, branch - r2).nearest;
-            push(
-                &mut rows,
-                par(r1, r2 + r3),
-                vec![r1, r2.max(r3), r2.min(r3)],
-                Kind::ParallelSeries,
-            );
-            r2 = neighbours(mask, r2).below;
-        }
-        r1 = neighbours(mask, r1).above;
-    }
-
-    sort(&mut rows);
-    rows.dedup();
-    rows.truncate(MAX_ROWS);
-    rows
 }
 
 /// Trimmer tolerance the trim searches allow for; ±20 % is typical for trimmers.
@@ -794,56 +716,59 @@ mod tests {
     }
 
     #[test]
-    fn series_finds_exact_pairs() {
-        // 1k6 has no E12 match but 1k + 560 ≈ 1k56 and 820 + 820 = 1k64 are close.
-        let rows = series(E12, 1600.0, 9.99);
-        assert!(!rows.is_empty());
-        for r in &rows {
-            let sum = r.resistors[0] + r.resistors[1];
-            assert!((sum - 1600.0).abs() / 1600.0 * 100.0 < 9.99);
-        }
-        // 2k = 1k + 1k is exact in E6.
-        let rows = series(SeriesMask::E6, 2000.0, 9.99);
+    fn pairs_match_the_original_searches() {
+        // 2k = 1k + 1k is exact in E6, and so is 500R = 1k || 1k.
+        let rows = nearest_upto(SeriesMask::E6, 2000.0, 9.99, 2);
         assert_eq!(rows[0].resistors, vec![1000.0, 1000.0]);
+        assert_eq!(rows[0].kind.circuit(), "R1 + R2");
         assert_eq!(rows[0].error_pct, 0.0);
-    }
-
-    #[test]
-    fn parallel_finds_exact_pairs() {
-        // 1k ∥ 1k = 500R; 750R ∥ 3k = 600R.
-        let rows = parallel(SeriesMask::E6, 500.0, 9.99);
+        let rows = nearest_upto(SeriesMask::E6, 500.0, 9.99, 2);
         assert_eq!(rows[0].resistors, vec![1000.0, 1000.0]);
-        let rows = parallel(E24, 600.0, 8.0);
+        assert_eq!(rows[0].kind.circuit(), "R1 || R2");
+        // 750R || 3k = 600R, smaller first as the original listed them.
+        let rows = nearest_upto(E24, 600.0, 8.0, 2);
         assert!(
             rows.iter()
-                .any(|r| r.resistors == vec![750.0, 3000.0] && r.error_pct.abs() < 1e-9)
+                .any(|r| r.resistors == vec![750.0, 3000.0] && r.error_pct == 0.0)
         );
-        for r in &rows {
-            let (a, b) = (r.resistors[0], r.resistors[1]);
-            let rp = a * b / (a + b);
-            assert!((rp - 600.0).abs() / 600.0 * 100.0 < 8.0);
-        }
     }
 
     #[test]
-    fn nearest_any_mixes_singles_and_pairs() {
-        // 1k23 from E12: no single value within 2 %, but pairs are.
-        let rows = nearest_any(E12, 1230.0, 2.0);
-        assert!(rows.iter().all(|r| r.error_pct.abs() < 2.0));
-        assert!(rows.iter().any(|r| r.kind == Kind::Series));
-        assert!(rows.iter().any(|r| r.kind == Kind::Parallel));
-        assert!(rows.iter().all(|r| r.resistors.len() == 2));
-        // 1k2 is itself in E12, so the single value comes first, even ahead
-        // of exact E24 pairs such as 1k + 200R.
-        let rows = nearest_any(E12, 1200.0, 2.0);
-        assert_eq!(rows[0].resistors, vec![1200.0]);
-        let rows = nearest_any(E24, 1200.0, 2.0);
-        assert_eq!(rows[0].resistors, vec![1200.0]);
-        assert_eq!(rows[1].error_pct, 0.0);
+    fn more_parts_only_when_closer() {
+        // 1k23 from E12: one part is 1k2 (-2.44 %), the best pair 1k5 || 6k8
+        // (-0.09 %), and 680R + 330R + 220R is exact, so four parts add nothing.
+        let one = nearest_upto(E12, 1230.0, 9.99, 1);
+        assert_eq!(one, nearest(E12, 1230.0));
+        let rows = nearest_upto(E12, 1230.0, 9.99, 4);
+        assert!(rows.iter().any(|r| r.resistors == vec![1200.0]));
+        assert!(rows.iter().any(|r| r.resistors == vec![1500.0, 6800.0]));
+        assert!(
+            rows.iter()
+                .any(|r| r.resistors == vec![680.0, 330.0, 220.0])
+        );
+        assert!(rows.iter().all(|r| r.resistors.len() < 4));
+        // 4k321 needs all four: each count must beat everything before it.
+        let rows = nearest_upto(E12, 4321.0, 9.99, 4);
+        let mut best = f64::INFINITY;
+        for n in 1..=4 {
+            let these: Vec<&Row> = rows.iter().filter(|r| r.resistors.len() == n).collect();
+            assert!(!these.is_empty(), "{n}");
+            if n > 1 {
+                assert!(these.iter().all(|r| r.error_pct.abs() < best), "{n}");
+            }
+            best = these.iter().map(|r| r.error_pct.abs()).fold(best, f64::min);
+        }
+        for r in &rows {
+            let total = r.kind.total(&r.resistors).unwrap();
+            assert!((pct(total, 4321.0) - r.error_pct).abs() < 1e-9);
+        }
         assert!(
             rows.windows(2)
                 .all(|w| w[0].error_pct.abs() <= w[1].error_pct.abs())
         );
+        // An exact single value needs nothing more.
+        let rows = nearest_upto(E24, 1200.0, 9.99, 4);
+        assert!(rows.iter().all(|r| r.resistors.len() == 1));
     }
 
     #[test]
@@ -903,14 +828,11 @@ mod tests {
     fn empty_mask_is_harmless() {
         let none = SeriesMask::default();
         assert!(nearest(none, 1000.0).is_empty());
-        assert!(series(none, 1000.0, 5.0).is_empty());
-        assert!(parallel(none, 1000.0, 5.0).is_empty());
-        assert!(nearest_any(none, 1000.0, 5.0).is_empty());
+        assert!(nearest_upto(none, 1000.0, 5.0, 4).is_empty());
         assert!(add_series(none, 1000.0, 1100.0).unwrap().is_empty());
         assert!(add_parallel(none, 1000.0, 900.0).unwrap().is_empty());
         assert!(divider(none, 0.5, 1e3, 1e4, 5.0).unwrap().is_empty());
         assert!(divider3(none, 0.5, 1e3, 1e4, 5.0).unwrap().is_empty());
-        assert!(network(none, 1000.0, 5.0).is_empty());
         assert!(trim_divider(none, 0.5, 1e3, 1e4, 1.0).unwrap().is_empty());
         assert!(trim_resistor(none, 1000.0, 1.0).unwrap().is_empty());
     }
@@ -918,30 +840,18 @@ mod tests {
     #[test]
     fn extreme_inputs_terminate() {
         let all = SeriesMask(0x3f);
-        let _ = series(all, 1e15, 2.0);
-        let _ = parallel(all, 1e-15, 2.0);
-        let _ = nearest_any(all, 1e15, 2.0);
+        let _ = nearest_upto(all, 1e15, 50.0, 4);
+        let _ = nearest_upto(all, 1e-15, 50.0, 4);
         let _ = add_series(all, 1.0, 1e15).unwrap();
         let _ = add_parallel(all, 1e15, 1e-15).unwrap();
         let _ = add_parallel(all, 1000.0, 999.999_999).unwrap();
         let _ = divider(all, 0.0001, 1e-3, 1e12, 2.0).unwrap();
         let _ = divider3(all, 0.0001, 1e-3, 1e12, 2.0).unwrap();
         let _ = divider3(all, 0.9999, 1e-3, 1e12, 2.0).unwrap();
-        let _ = network(all, 1e15, 50.0);
-        let _ = network(all, 1e-15, 50.0);
         let _ = trim_divider(all, 0.0001, 1e-3, 1e12, 0.01).unwrap();
         let _ = trim_divider(all, 0.99, 1e-3, 1e12, 0.5).unwrap();
         let _ = trim_resistor(all, 1e-6, 0.01).unwrap();
         let _ = trim_resistor(all, 1e12, 90.0).unwrap();
-    }
-
-    fn total(r: &Row) -> f64 {
-        let v = &r.resistors;
-        match r.kind {
-            Kind::SeriesParallel => v[0] + par(v[1], v[2]),
-            Kind::ParallelSeries => par(v[0], v[1] + v[2]),
-            _ => unreachable!(),
-        }
     }
 
     #[test]
@@ -964,24 +874,27 @@ mod tests {
             assert!((pct(bottom / (top + bottom), 0.3) - r.error_pct).abs() < 1e-9);
             assert!((1e3..=1e4).contains(&par(top, bottom)));
         }
+        // No pair beats the worst three-resistor row within 2 %.
+        assert!(rows.iter().all(|r| r.kind != Kind::DividerDnp));
+        // With a wide limit the pairs that do beat some of them are listed,
+        // with R3 not fitted.
+        let rows = divider3(E12, 0.3, 1e3, 1e4, 9.99).unwrap();
+        let dnp: Vec<&Row> = rows.iter().filter(|r| r.kind == Kind::DividerDnp).collect();
+        assert!(dnp.iter().any(|r| r.resistors == vec![27e3, 12e3]));
+        let worst3 = rows
+            .iter()
+            .filter(|r| r.resistors.len() == 3)
+            .map(|r| r.error_pct.abs())
+            .fold(0.0, f64::max);
+        assert!(dnp.iter().all(|r| r.error_pct.abs() <= worst3));
+        // An exact pair still shows when every three-resistor row is exact too.
+        let rows = divider3(E12, 0.5, 1e3, 1e4, 0.01).unwrap();
+        assert!(rows.iter().all(|r| r.error_pct == 0.0));
+        assert_eq!(rows[0].kind, Kind::DividerDnp);
         assert_eq!(
             divider3(E12, 1.5, 1e3, 1e4, 1.0),
             Err(DividerError::RatioOutOfRange)
         );
-    }
-
-    #[test]
-    fn network_beats_pairs() {
-        // 1k23 from E12: the best pair is 1k2 + 27R (-0.24 %); three parts do better.
-        let rows = network(E12, 1230.0, 1.0);
-        assert!(!rows.is_empty());
-        assert!(rows[0].error_pct.abs() < 0.05);
-        assert!(rows.iter().any(|r| r.kind == Kind::SeriesParallel));
-        assert!(rows.iter().any(|r| r.kind == Kind::ParallelSeries));
-        for r in &rows {
-            assert!((pct(total(r), 1230.0) - r.error_pct).abs() < 1e-9);
-            assert!(r.error_pct.abs() < 1.0);
-        }
     }
 
     #[test]

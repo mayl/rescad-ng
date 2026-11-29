@@ -123,7 +123,7 @@ input.field.invalid { border-color: var(--invalid); box-shadow: 0 0 0 1px var(--
 .ratio { display: flex; align-items: center; gap: 6px; }
 .slash { font-size: 16px; }
 .hint { color: var(--weak); margin: 8px 0 10px; font-size: 13px; }
-.modes { display: flex; gap: 4px; margin-bottom: 8px; }
+.modes { display: flex; align-items: center; gap: 4px; margin-bottom: 8px; }
 
 .diagram { display: block; margin-top: 8px; fill: none; stroke: var(--weak); stroke-width: 1.2; }
 .diagram text { fill: var(--weak); stroke: none; font-size: 12px; }
@@ -141,7 +141,8 @@ h3 { font-size: 14px; margin: 10px 0 4px; padding-top: 10px; border-top: 1px sol
 .series { display: flex; gap: 2px; }
 .chip { min-width: 40px; }
 .limit { display: flex; align-items: center; gap: 6px; margin: 10px 0; }
-.limit input.field { width: 72px; font-size: 13px; }
+.limit-field { display: flex; align-items: center; gap: 6px; }
+.limit-field input.field { width: 72px; font-size: 13px; }
 
 .parts { border-top: 1px solid var(--line); padding-top: 6px; }
 .part { display: flex; align-items: center; gap: 6px; height: 30px; }

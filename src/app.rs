@@ -17,51 +17,19 @@ enum Tab {
     Nearest,
     Series,
     Parallel,
-    Network,
     Divider,
     Trim,
     About,
 }
 
 impl Tab {
-    const ALL: [(Tab, &'static str, Key); 7] = [
+    const ALL: [(Tab, &'static str, Key); 6] = [
         (Tab::Nearest, "Nearest", Key::N),
         (Tab::Series, "Series", Key::S),
         (Tab::Parallel, "Parallel", Key::P),
-        (Tab::Network, "Network", Key::W),
         (Tab::Divider, "Divider", Key::D),
         (Tab::Trim, "Trim", Key::T),
         (Tab::About, "About", Key::A),
-    ];
-}
-
-/// What the Nearest tab searches.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum NearestMode {
-    Single,
-    Series,
-    Parallel,
-    Any,
-}
-
-impl NearestMode {
-    const ALL: [(NearestMode, &'static str, &'static str); 4] = [
-        (
-            NearestMode::Single,
-            "Single",
-            "The closest preferred values",
-        ),
-        (NearestMode::Series, "Series", "Pairs R1 + R2 in series"),
-        (
-            NearestMode::Parallel,
-            "Parallel",
-            "Pairs R1 || R2 in parallel",
-        ),
-        (
-            NearestMode::Any,
-            "Any",
-            "Single values and series and parallel pairs together",
-        ),
     ];
 }
 
@@ -92,7 +60,8 @@ pub struct ResCadApp {
     value: String,
     /// The resistor the Series and Parallel tabs tune.
     existing: String,
-    nearest_mode: NearestMode,
+    /// The most resistors the Nearest tab combines.
+    nearest_parts: u8,
     ratio_num: String,
     ratio_den: String,
     ro_max: String,
@@ -121,7 +90,7 @@ impl Default for ResCadApp {
             tab: Tab::Nearest,
             value: "1k23".into(),
             existing: "1k".into(),
-            nearest_mode: NearestMode::Single,
+            nearest_parts: 1,
             ratio_num: "0.5".into(),
             ratio_den: "1".into(),
             ro_max: "10k".into(),
@@ -146,17 +115,11 @@ impl ResCadApp {
         match (self.tab, self.trim_mode) {
             (Tab::Series, _) => Mode::AddSeries,
             (Tab::Parallel, _) => Mode::AddParallel,
-            (Tab::Network, _) => Mode::Network,
             (Tab::Divider, _) if self.divider3 => Mode::Divider3,
             (Tab::Divider, _) => Mode::Divider,
             (Tab::Trim, TrimMode::Divider) => Mode::TrimDivider,
             (Tab::Trim, TrimMode::Resistor) => Mode::TrimResistor,
-            (Tab::Nearest | Tab::About, _) => match self.nearest_mode {
-                NearestMode::Single => Mode::Nearest,
-                NearestMode::Series => Mode::Series,
-                NearestMode::Parallel => Mode::Parallel,
-                NearestMode::Any => Mode::NearestAny,
-            },
+            (Tab::Nearest | Tab::About, _) => Mode::Nearest(self.nearest_parts),
         }
     }
 
@@ -202,7 +165,10 @@ impl ResCadApp {
             return false;
         };
         ui.add_space(6.0);
-        let scale = ((ui.available_width() - 8.0) / sk.width).min(4.5);
+        // Tall networks are kept to about the height of two parallel parts.
+        let scale = ((ui.available_width() - 8.0) / sk.width)
+            .min(4.5)
+            .min(80.0 / sk.height);
         let (rect, _) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), sk.height * scale),
             Sense::hover(),
@@ -344,25 +310,40 @@ impl ResCadApp {
 
         let first_id;
         match self.tab {
-            Tab::Nearest | Tab::Network => {
-                if self.tab == Tab::Nearest {
-                    ui.horizontal(|ui| {
-                        for (mode, name, tip) in NearestMode::ALL {
-                            let on = self.nearest_mode == mode;
-                            if ui
-                                .add(egui::Button::selectable(on, name))
-                                .on_hover_text(tip)
-                                .clicked()
-                                && !on
-                            {
-                                self.nearest_mode = mode;
-                                self.selected = Some(0);
-                                self.focus_input = true;
-                            }
+            Tab::Nearest => {
+                ui.horizontal(|ui| {
+                    ui.label("Up to");
+                    for n in 1..=4u8 {
+                        let on = self.nearest_parts == n;
+                        let tip = if n == 1 {
+                            "The closest single preferred values".to_string()
+                        } else {
+                            format!(
+                                "Networks of up to {n} resistors in series and parallel, \
+                                 each listed only if it gets closer than anything with fewer"
+                            )
+                        };
+                        if ui
+                            .add(
+                                egui::Button::selectable(on, n.to_string())
+                                    .min_size(Vec2::new(24.0, 0.0)),
+                            )
+                            .on_hover_text(tip)
+                            .clicked()
+                            && !on
+                        {
+                            self.nearest_parts = n;
+                            self.selected = Some(0);
+                            self.focus_input = true;
                         }
+                    }
+                    ui.label(if self.nearest_parts == 1 {
+                        "resistor"
+                    } else {
+                        "resistors"
                     });
-                    ui.add_space(4.0);
-                }
+                });
+                ui.add_space(4.0);
                 first_id = "value";
                 self.value_field(ui);
                 ui.add_space(4.0);
@@ -511,7 +492,6 @@ impl ResCadApp {
 
         ui.add_space(6.0);
         if self.tab == Tab::Trim {
-            self.trim_control(ui);
             return;
         }
         ui.horizontal(|ui| {
@@ -547,6 +527,9 @@ impl ResCadApp {
                 let r = ui.add(field(&mut self.value, "value"));
                 mark_invalid(ui, &r, units::parse(&self.value).is_none());
                 ui.end_row();
+                if self.tab == Tab::Trim {
+                    self.trim_row(ui);
+                }
             });
     }
 
@@ -572,16 +555,20 @@ impl ResCadApp {
                 let r = ui.add(field(&mut self.ro_min, "ro_min"));
                 mark_invalid(ui, &r, units::parse(&self.ro_min).is_none());
                 ui.end_row();
+                if self.tab == Tab::Trim {
+                    self.trim_row(ui);
+                }
             });
     }
 
-    /// The required adjustment range; see [`table::auto_trim`] for "auto".
-    fn trim_control(&mut self, ui: &mut egui::Ui) {
+    /// The required adjustment range, as a row of the input grid; see
+    /// [`table::auto_trim`] for "auto".
+    fn trim_row(&mut self, ui: &mut egui::Ui) {
         if self.trim_auto {
             self.trim = self.inputs().auto_trim();
         }
+        ui.label("Trim range ±");
         ui.horizontal(|ui| {
-            ui.label("Trim range ±");
             let resp = ui.add(
                 egui::DragValue::new(&mut self.trim)
                     .range(0.01..=90.0)
@@ -607,6 +594,7 @@ impl ResCadApp {
                 self.trim_auto = true;
             }
         });
+        ui.end_row();
     }
 
     fn colour_bands(&self, ui: &mut egui::Ui) {
@@ -805,7 +793,7 @@ impl ResCadApp {
             ui.heading(RichText::new("ResCAD NG").size(26.0).strong());
             ui.label(format!("version {}", env!("CARGO_PKG_VERSION")));
             ui.add_space(6.0);
-            ui.label("Standard-value resistor calculator: nearest value and pairs, tuning a resistor with a second one, three-resistor networks, dividers and trimmer circuits.");
+            ui.label("Standard-value resistor calculator: nearest value from up to four resistors, tuning a resistor with a second one, dividers of two or three resistors and trimmer circuits.");
             ui.add_space(6.0);
             ui.label(
                 RichText::new("A tribute to Resistor CAD 2.0 © 1996–2006 Terry Harris, Vader Systems").weak(),
@@ -890,10 +878,15 @@ impl eframe::App for ResCadApp {
             .resizable(false)
             .exact_size(272.0)
             .show(ui, |ui| {
-                self.input_panel(ui);
-                // Make sure the band display reflects the current inputs.
-                let _ = self.results();
-                self.colour_bands(ui);
+                // Scrolls when a four-part result doesn't fit a small window.
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        self.input_panel(ui);
+                        // Make sure the band display reflects the current inputs.
+                        let _ = self.results();
+                        self.colour_bands(ui);
+                    });
             });
 
         egui::CentralPanel::default().show(ui, |ui| self.results_panel(ui));

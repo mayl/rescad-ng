@@ -8,19 +8,12 @@ use crate::units;
 /// A calculator.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Mode {
-    /// The nearest single values.
-    Nearest,
-    /// Pairs R1 + R2.
-    Series,
-    /// Pairs R1 ∥ R2.
-    Parallel,
-    /// Single values and both kinds of pair together.
-    NearestAny,
+    /// The nearest value made of up to this many resistors (1 to 4).
+    Nearest(u8),
     /// An existing resistor tuned up with a second one in series.
     AddSeries,
     /// An existing resistor tuned down with a second one in parallel.
     AddParallel,
-    Network,
     Divider,
     /// Divider with one leg made of two resistors.
     Divider3,
@@ -42,15 +35,15 @@ impl Mode {
     /// One-line description of what is searched for.
     pub fn hint(self) -> &'static str {
         match self {
-            Mode::Nearest => "Closest preferred values",
-            Mode::Series => "R1 + R2 in series",
-            Mode::Parallel => "R1 || R2 in parallel",
-            Mode::NearestAny => "R,  R1 + R2  or  R1 || R2",
+            Mode::Nearest(1) => "Closest preferred values",
+            Mode::Nearest(2) => "R,  or R1 + R2  or  R1 || R2 if closer",
+            Mode::Nearest(_) => "Fewer parts unless more get closer",
             Mode::AddSeries => "Raise R1 with R2 in series: R1 + R2",
             Mode::AddParallel => "Lower R1 with R2 in parallel: R1 || R2",
-            Mode::Network => "R1 + (R2 || R3)  or  R1 || (R2 + R3)",
             Mode::Divider => "ratio = R2 / (R1+R2)    RO = R1 || R2",
-            Mode::Divider3 => "R1+R2 / R3,  R1||R2 / R3,  R1 / R2+R3  or  R1 / R2||R3",
+            Mode::Divider3 => {
+                "R1+R2 / R3,  R1||R2 / R3,  R1 / R2+R3  or  R1 / R2||R3 (R3 DNP if a pair wins)"
+            }
             Mode::TrimDivider => "ratio = R2/Rt … (R2+P)/Rt,  Rt = R1+P+R2",
             Mode::TrimResistor => "Rs + P,  Rs + (P || Rp)  or  (Rs + P) || Rp",
         }
@@ -58,13 +51,12 @@ impl Mode {
 
     pub fn columns(self) -> &'static [&'static str] {
         match self {
-            Mode::Nearest => &["% err", "R"],
-            Mode::Series => &["% err", "R1", "R2", "R1+R2"],
-            Mode::Parallel => &["% err", "R1", "R2", "R1||R2"],
-            Mode::NearestAny => &["% err", "R1", "R2", "Total", "Circuit"],
+            Mode::Nearest(0 | 1) => &["% err", "R"],
+            Mode::Nearest(2) => &["% err", "R1", "R2", "Total", "Circuit"],
+            Mode::Nearest(3) => &["% err", "R1", "R2", "R3", "Total", "Circuit"],
+            Mode::Nearest(_) => &["% err", "R1", "R2", "R3", "R4", "Total", "Circuit"],
             Mode::AddSeries => &["% err", "R2", "R1+R2"],
             Mode::AddParallel => &["% err", "R2", "R1||R2"],
-            Mode::Network => &["% err", "R1", "R2", "R3", "Total", "Circuit"],
             Mode::Divider => &["% err", "R1", "R2", "Ratio", "RO"],
             Mode::Divider3 => &["% err", "R1", "R2", "R3", "Ratio", "RO", "Circuit"],
             Mode::TrimDivider => &["±adj %", "R1", "P", "R2", "Wiper", "RO"],
@@ -103,7 +95,7 @@ impl Default for Params {
     fn default() -> Self {
         let mask = SeriesMask::E12;
         Self {
-            mode: Mode::Nearest,
+            mode: Mode::Nearest(1),
             value: "1k23".into(),
             existing: "1k".into(),
             ratio_num: "0.5".into(),
@@ -174,13 +166,11 @@ pub fn compute(p: &Params) -> Result<Vec<Row>, String> {
         DividerError::TrimOutOfRange => "The trim range would take the ratio past 1".to_string(),
     };
     match p.mode {
-        Mode::Nearest => Ok(calc::nearest(p.mask, need(&p.value, "value")?)),
-        Mode::Series => Ok(calc::series(p.mask, need(&p.value, "value")?, p.max_err)),
-        Mode::Parallel => Ok(calc::parallel(p.mask, need(&p.value, "value")?, p.max_err)),
-        Mode::NearestAny => Ok(calc::nearest_any(
+        Mode::Nearest(parts) => Ok(calc::nearest_upto(
             p.mask,
             need(&p.value, "value")?,
             p.max_err,
+            parts,
         )),
         Mode::AddSeries | Mode::AddParallel => {
             let existing = need(&p.existing, "existing resistor")?;
@@ -202,7 +192,6 @@ pub fn compute(p: &Params) -> Result<Vec<Row>, String> {
                 .to_string()
             })
         }
-        Mode::Network => Ok(calc::network(p.mask, need(&p.value, "value")?, p.max_err)),
         Mode::Divider => {
             let (ratio, ro_min, ro_max) = divider_inputs()?;
             calc::divider(p.mask, ratio, ro_min, ro_max, p.max_err).map_err(divider_error)
@@ -248,44 +237,33 @@ pub fn cells(p: &Params, row: &Row) -> Vec<String> {
             out.push(units::format_digits(a * b / (a + b), 5));
             return out;
         }
-        (Mode::NearestAny, &[a]) => {
-            out.extend([ohms(a), "–".into(), ohms(a), "single".into()]);
+        (Mode::Nearest(parts), _) if parts > 1 => {
+            for i in 0..parts as usize {
+                out.push(r.get(i).map_or("–".into(), |&v| ohms(v)));
+            }
+            let total = row.kind.total(r).unwrap_or(f64::NAN);
+            out.push(units::format_digits(total, 5));
+            out.push(if r.len() == 1 {
+                "single".into()
+            } else {
+                row.kind.circuit().into()
+            });
             return out;
         }
         _ => {}
     }
     out.extend(r.iter().map(|&v| ohms(v)));
-    match (p.mode, &r[..]) {
-        (Mode::NearestAny, &[a, b]) => {
-            let total = if row.kind == Kind::Series {
-                a + b
-            } else {
-                a * b / (a + b)
-            };
-            out.push(units::format_digits(total, 5));
+    if row.kind == Kind::DividerDnp {
+        out.push("DNP".into());
+    }
+    if p.mode.is_divider() {
+        if let Some((top, bottom)) = row.kind.divider_legs(r) {
+            out.push(format!("{:.5}", bottom / (top + bottom)));
+            out.push(ohms(top * bottom / (top + bottom)));
+        }
+        if p.mode == Mode::Divider3 {
             out.push(row.kind.circuit().into());
         }
-        (Mode::Network, &[a, b, c]) => {
-            let total = if row.kind == Kind::SeriesParallel {
-                a + b * c / (b + c)
-            } else {
-                a * (b + c) / (a + b + c)
-            };
-            out.push(units::format_digits(total, 5));
-            out.push(row.kind.circuit().into());
-        }
-        (Mode::Series, &[a, b]) => out.push(ohms(a + b)),
-        (Mode::Parallel, &[a, b]) => out.push(ohms(a * b / (a + b))),
-        (Mode::Divider | Mode::Divider3, _) => {
-            if let Some((top, bottom)) = row.kind.divider_legs(r) {
-                out.push(format!("{:.5}", bottom / (top + bottom)));
-                out.push(ohms(top * bottom / (top + bottom)));
-            }
-            if p.mode == Mode::Divider3 {
-                out.push(row.kind.circuit().into());
-            }
-        }
-        _ => {}
     }
     out
 }
@@ -331,13 +309,12 @@ mod tests {
     #[test]
     fn every_mode_fills_its_columns() {
         for mode in [
-            Mode::Nearest,
-            Mode::Series,
-            Mode::Parallel,
-            Mode::NearestAny,
+            Mode::Nearest(1),
+            Mode::Nearest(2),
+            Mode::Nearest(3),
+            Mode::Nearest(4),
             Mode::AddSeries,
             Mode::AddParallel,
-            Mode::Network,
             Mode::Divider,
             Mode::Divider3,
             Mode::TrimDivider,

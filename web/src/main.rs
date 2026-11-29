@@ -22,49 +22,19 @@ enum Tab {
     Nearest,
     Series,
     Parallel,
-    Network,
     Divider,
     Trim,
     About,
 }
 
 /// Tabs with their Alt+key shortcut (as a `KeyboardEvent.code`).
-const TABS: [(Tab, &str, &str); 7] = [
+const TABS: [(Tab, &str, &str); 6] = [
     (Tab::Nearest, "Nearest", "KeyN"),
     (Tab::Series, "Series", "KeyS"),
     (Tab::Parallel, "Parallel", "KeyP"),
-    (Tab::Network, "Network", "KeyW"),
     (Tab::Divider, "Divider", "KeyD"),
     (Tab::Trim, "Trim", "KeyT"),
     (Tab::About, "About", "KeyA"),
-];
-
-/// What the Nearest tab searches.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum NearestMode {
-    Single,
-    Series,
-    Parallel,
-    Any,
-}
-
-const NEAREST_MODES: [(NearestMode, &str, &str); 4] = [
-    (
-        NearestMode::Single,
-        "Single",
-        "The closest preferred values",
-    ),
-    (NearestMode::Series, "Series", "Pairs R1 + R2 in series"),
-    (
-        NearestMode::Parallel,
-        "Parallel",
-        "Pairs R1 || R2 in parallel",
-    ),
-    (
-        NearestMode::Any,
-        "Any",
-        "Single values and series and parallel pairs together",
-    ),
 ];
 
 /// Alt+digit shortcuts for the series buttons, as on the desktop.
@@ -86,7 +56,8 @@ fn main() {
 #[derive(Clone, Copy)]
 struct State {
     tab: RwSignal<Tab>,
-    nearest_mode: RwSignal<NearestMode>,
+    /// The most resistors the Nearest tab combines.
+    nearest_parts: RwSignal<u8>,
     trim_divider: RwSignal<bool>,
     /// The Divider tab searches three-resistor dividers.
     divider3: RwSignal<bool>,
@@ -113,7 +84,7 @@ impl State {
     fn new() -> Self {
         let defaults = Params::default();
         let tab = RwSignal::new(Tab::Nearest);
-        let nearest_mode = RwSignal::new(NearestMode::Single);
+        let nearest_parts = RwSignal::new(1u8);
         let trim_divider = RwSignal::new(true);
         let divider3 = RwSignal::new(false);
         let value = RwSignal::new(defaults.value.clone());
@@ -133,16 +104,10 @@ impl State {
                 (Tab::Divider, _) if divider3.get() => Mode::Divider3,
                 (Tab::Series, _) => Mode::AddSeries,
                 (Tab::Parallel, _) => Mode::AddParallel,
-                (Tab::Network, _) => Mode::Network,
                 (Tab::Divider, _) => Mode::Divider,
                 (Tab::Trim, true) => Mode::TrimDivider,
                 (Tab::Trim, false) => Mode::TrimResistor,
-                (Tab::Nearest | Tab::About, _) => match nearest_mode.get() {
-                    NearestMode::Single => Mode::Nearest,
-                    NearestMode::Series => Mode::Series,
-                    NearestMode::Parallel => Mode::Parallel,
-                    NearestMode::Any => Mode::NearestAny,
-                },
+                (Tab::Nearest | Tab::About, _) => Mode::Nearest(nearest_parts.get()),
             };
             let mut p = Params {
                 mode,
@@ -168,7 +133,7 @@ impl State {
 
         let state = Self {
             tab,
-            nearest_mode,
+            nearest_parts,
             trim_divider,
             divider3,
             value,
@@ -350,7 +315,7 @@ fn App() -> impl IntoView {
     on_cleanup(move || handle.remove());
     Effect::new(move |_| {
         state.tab.track();
-        state.nearest_mode.track();
+        state.nearest_parts.track();
         state.trim_divider.track();
         state.divider3.track();
         focus_first_input();
@@ -444,11 +409,21 @@ fn field(sig: RwSignal<String>, first: bool, narrow: bool) -> impl IntoView {
 
 #[component]
 fn Inputs(state: State) -> impl IntoView {
+    // The Trim tab's adjustment range, as the last row of its input grid.
+    let trim_row = move || {
+        (state.tab.get() == Tab::Trim).then(|| {
+            view! {
+                <label>"Trim range ±"</label>
+                {limit_field(state, true)}
+            }
+        })
+    };
     let value_field = move || {
         view! {
             <div class="grid">
                 <label>"Desired value"</label>
                 {field(state.value, true, false)}
+                {trim_row}
             </div>
         }
     };
@@ -465,6 +440,7 @@ fn Inputs(state: State) -> impl IntoView {
                 {field(state.ro_max, false, false)}
                 <label>"Output R min"</label>
                 {field(state.ro_min, false, false)}
+                {trim_row}
             </div>
         }
     };
@@ -476,7 +452,12 @@ fn Inputs(state: State) -> impl IntoView {
             Some(rows.get(state.selected.get()?)?.kind)
         });
         let sk = sketch::sketch(kind?)?;
-        Some(sketch_svg(&sk, (260.0 / sk.width).min(4.5), true))
+        // Tall networks are kept to about the height of two parallel parts.
+        Some(sketch_svg(
+            &sk,
+            (260.0 / sk.width).min(4.5).min(80.0 / sk.height),
+            true,
+        ))
     };
 
     let mode_button = move |sig: RwSignal<bool>, on: bool, name, tip| {
@@ -493,15 +474,23 @@ fn Inputs(state: State) -> impl IntoView {
         }
     };
 
-    move || match state.tab.get() {
+    move || {
+        match state.tab.get() {
         Tab::Nearest => view! {
             <div class="modes">
-                {NEAREST_MODES
-                    .iter()
-                    .map(|&(mode, name, tip)| {
-                        mode_chip(state.nearest_mode, state.selected, mode, name, tip)
-                    })
+                <span class="weak">"Up to"</span>
+                {[
+                    (1u8, "1", "The closest single preferred values"),
+                    (2, "2", "Pairs in series or parallel, listed if closer than one resistor"),
+                    (3, "3", "Networks of up to 3 resistors, each listed only if closer than anything with fewer"),
+                    (4, "4", "Networks of up to 4 resistors, each listed only if closer than anything with fewer"),
+                ]
+                    .into_iter()
+                    .map(|(n, name, tip)| mode_chip(state.nearest_parts, state.selected, n, name, tip))
                     .collect_view()}
+                <span class="weak">
+                    {move || if state.nearest_parts.get() == 1 { "resistor" } else { "resistors" }}
+                </span>
             </div>
             {value_field()}
             <p class="hint">{hint}</p>
@@ -569,6 +558,7 @@ fn Inputs(state: State) -> impl IntoView {
         }
         .into_any(),
     }
+    }
 }
 
 /// One of a row of chips choosing between variants of a tab; choosing one
@@ -625,68 +615,77 @@ fn SeriesPicker(state: State) -> impl IntoView {
     }
 }
 
-/// The max error, or for the trimmer modes the trim range, with "auto".
+/// The max error, shown below the series except on the Trim tab, whose trim
+/// range sits with its other inputs.
 #[component]
 fn Limit(state: State) -> impl IntoView {
     move || {
-        let trim = state.tab.get() == Tab::Trim;
-        let (label, signal, auto, tip) = if trim {
-            (
-                "Trim range ±",
-                state.trim,
-                state.trim_auto,
-                format!(
-                    "How far either side of the target the trimmer must reach, even with the \
-                     trimmer {:.0} % low. Auto covers the tolerance of the selected series. \
-                     Trimmers come from the 1-2-5 values.",
-                    calc::POT_TOLERANCE * 100.0
-                ),
-            )
-        } else {
-            (
-                "Max error ±",
-                state.max_err,
-                state.max_err_auto,
-                "Results further off than this are not shown".to_string(),
-            )
-        };
-        let shown = move || {
-            state.params.with(|p| {
-                let v = if trim { p.trim } else { p.max_err };
-                format!("{v:.2}")
-            })
-        };
-        view! {
-            <div class="limit" title=tip>
-                <label>{label}</label>
-                <input
-                    type="number"
-                    class="field narrow"
-                    min="0.01"
-                    max=if trim { "90" } else { "50" }
-                    step="0.05"
-                    prop:value=shown
-                    on:change=move |ev| {
-                        if let Ok(v) = event_target_value(&ev).parse::<f64>()
-                            && v > 0.0
-                        {
-                            signal.set(v);
-                            auto.set(false);
-                        }
+        (state.tab.get() != Tab::Trim).then(|| {
+            view! {
+                <div class="limit">
+                    <label>"Max error ±"</label>
+                    {limit_field(state, false)}
+                </div>
+            }
+        })
+    }
+}
+
+/// The max error or, with `trim`, the trim range, with "auto".
+fn limit_field(state: State, trim: bool) -> impl IntoView {
+    let (signal, auto, tip) = if trim {
+        (
+            state.trim,
+            state.trim_auto,
+            format!(
+                "How far either side of the target the trimmer must reach, even with the \
+                 trimmer {:.0} % low. Auto covers the tolerance of the selected series. \
+                 Trimmers come from the 1-2-5 values.",
+                calc::POT_TOLERANCE * 100.0
+            ),
+        )
+    } else {
+        (
+            state.max_err,
+            state.max_err_auto,
+            "Results further off than this are not shown".to_string(),
+        )
+    };
+    let shown = move || {
+        state.params.with(|p| {
+            let v = if trim { p.trim } else { p.max_err };
+            format!("{v:.2}")
+        })
+    };
+    view! {
+        <span class="limit-field" title=tip>
+            <input
+                type="number"
+                class="field narrow"
+                min="0.01"
+                max=if trim { "90" } else { "50" }
+                step="0.05"
+                prop:value=shown
+                on:change=move |ev| {
+                    if let Ok(v) = event_target_value(&ev).parse::<f64>()
+                        && v > 0.0
+                    {
+                        signal.set(v);
+                        auto.set(false);
                     }
-                />
-                <span>"%"</span>
-                <Show when=move || !auto.get()>
-                    <button
-                        class="chip small"
-                        title="Use the default for the selected series"
-                        on:click=move |_| auto.set(true)
-                    >
-                        "auto"
-                    </button>
-                </Show>
-            </div>
-        }
+                }
+            />
+            <span>"%"</span>
+            <Show when=move || !auto.get()>
+                <button
+                    class="chip small"
+                    title="Use the default for the selected series"
+                    on:click=move |_| auto.set(true)
+                >
+                    "auto"
+                </button>
+            </Show>
+        </span>
     }
 }
 
@@ -1047,7 +1046,7 @@ fn About() -> impl IntoView {
             <h1>"ResCAD NG"</h1>
             <p>{format!("version {}", env!("CARGO_PKG_VERSION"))}</p>
             <p>
-                "Standard-value resistor calculator: nearest value and pairs, tuning a resistor with a second one, three-resistor networks, dividers and trimmer circuits."
+                "Standard-value resistor calculator: nearest value from up to four resistors, tuning a resistor with a second one, dividers of two or three resistors and trimmer circuits."
             </p>
             <p class="weak">
                 "A tribute to Resistor CAD 2.0 © 1996–2006 Terry Harris, Vader Systems"

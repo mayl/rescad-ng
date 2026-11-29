@@ -4,6 +4,7 @@
 //! body is 10 × 5 units.
 
 use crate::calc::Kind;
+use crate::net::{self, LABELS, Net};
 
 /// One thing to draw.
 #[derive(Clone, Debug, PartialEq)]
@@ -145,19 +146,21 @@ fn line(x1: f32, y1: f32, x2: f32, y2: f32) -> Shape {
     }
 }
 
-/// A two-terminal network: ○─ part ─○.
+/// A two-terminal network: ○─ part ─○, taller than usual if the part needs it.
 fn two_terminal(part: Part) -> Sketch {
+    let height = HEIGHT.max(part.size().1 + 2.0 * VGAP);
+    let mid = height / 2.0;
     let mut shapes = Vec::new();
     let x0 = DOT_RADIUS;
-    shapes.push(Shape::Terminal { x: x0, y: MID });
-    shapes.push(line(x0 + DOT_RADIUS, MID, x0 + GAP, MID));
-    let end = part.draw(x0 + GAP, MID, &mut shapes);
+    shapes.push(Shape::Terminal { x: x0, y: mid });
+    shapes.push(line(x0 + DOT_RADIUS, mid, x0 + GAP, mid));
+    let end = part.draw(x0 + GAP, mid, &mut shapes);
     let x1 = end + GAP;
-    shapes.push(line(end, MID, x1 - DOT_RADIUS, MID));
-    shapes.push(Shape::Terminal { x: x1, y: MID });
+    shapes.push(line(end, mid, x1 - DOT_RADIUS, mid));
+    shapes.push(Shape::Terminal { x: x1, y: mid });
     Sketch {
         width: x1 + DOT_RADIUS,
-        height: HEIGHT,
+        height,
         shapes,
     }
 }
@@ -196,12 +199,7 @@ pub fn sketch(kind: Kind) -> Option<Sketch> {
         Kind::Plain | Kind::PotDivider => return None,
         Kind::Series => two_terminal(Series(vec![R("R1"), R("R2")])),
         Kind::Parallel => two_terminal(Parallel(vec![R("R1"), R("R2")])),
-        Kind::SeriesParallel => {
-            two_terminal(Series(vec![R("R1"), Parallel(vec![R("R2"), R("R3")])]))
-        }
-        Kind::ParallelSeries => {
-            two_terminal(Parallel(vec![R("R1"), Series(vec![R("R2"), R("R3")])]))
-        }
+        Kind::Net(i) => two_terminal(part(&net::NETS[i as usize], &mut 0)),
         Kind::PotSeries => two_terminal(Series(vec![R("Rs"), Pot("P")])),
         Kind::PotSeriesShunt => {
             two_terminal(Series(vec![R("Rs"), Parallel(vec![Pot("P"), R("Rp")])]))
@@ -211,7 +209,20 @@ pub fn sketch(kind: Kind) -> Option<Sketch> {
         Kind::DividerTopParallel => divider(Parallel(vec![R("R1"), R("R2")]), R("R3")),
         Kind::DividerBottomSeries => divider(R("R1"), Series(vec![R("R2"), R("R3")])),
         Kind::DividerBottomParallel => divider(R("R1"), Parallel(vec![R("R2"), R("R3")])),
+        Kind::DividerDnp => divider(R("R1"), Parallel(vec![R("R2"), R("DNP")])),
     })
+}
+
+/// A network shape as parts, numbered from `n` on.
+fn part(net: &Net, n: &mut usize) -> Part {
+    match net {
+        Net::R => {
+            *n += 1;
+            R(LABELS[*n - 1])
+        }
+        Net::S(c) => Series(c.iter().map(|c| part(c, n)).collect()),
+        Net::P(c) => Parallel(c.iter().map(|c| part(c, n)).collect()),
+    }
 }
 
 #[cfg(test)]
@@ -220,11 +231,10 @@ mod tests {
 
     #[test]
     fn sketches_fit_their_box_and_name_every_part() {
+        let nets = (0..net::NETS.len() as u8).map(Kind::Net);
         for kind in [
             Kind::Series,
             Kind::Parallel,
-            Kind::SeriesParallel,
-            Kind::ParallelSeries,
             Kind::PotSeries,
             Kind::PotSeriesShunt,
             Kind::PotShunt,
@@ -232,7 +242,11 @@ mod tests {
             Kind::DividerTopParallel,
             Kind::DividerBottomSeries,
             Kind::DividerBottomParallel,
-        ] {
+            Kind::DividerDnp,
+        ]
+        .into_iter()
+        .chain(nets)
+        {
             let s = sketch(kind).unwrap();
             let inside = |x: f32, y: f32| {
                 (-0.01..=s.width + 0.01).contains(&x) && (-0.01..=s.height + 0.01).contains(&y)
@@ -255,7 +269,10 @@ mod tests {
                 }
             }
             labels.sort();
-            let mut want = kind.labels(3).to_vec();
+            let mut want = kind.labels(labels.len()).to_vec();
+            if kind == Kind::DividerDnp {
+                want.push("DNP");
+            }
             want.sort();
             assert_eq!(labels, want, "{kind:?}");
         }
